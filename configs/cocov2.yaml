@@ -1,0 +1,79 @@
+# Settings of the picxel detector on the COCO v2 dataset.
+#
+# Every key has a default value in src/picxel/config.py. A misspelt key stops
+# the program with a clear message.
+
+data:
+  root: /home/dr_mokira/Datasets/cocov2
+  train: train                # Folder with "images" and "labels".
+  test: test                  # Folder with "images" and "labels".
+  ignore_empty_boxes: true    # false refuses the image of an empty box.
+  validation_images: 1000     # Images drawn from the test set for validation.
+  workers: 4                  # Processes that read the images.
+  preprocess:
+    input_size: 640           # Side of the square that receives each image.
+    reduction: 1              # The network receives 640 / 1 = 640 x 640.
+    colour_reduction: 1       # The colours are also measured in 640 x 640.
+    edge_factor: 2.0          # Limit of the edges, times their mean strength.
+    colour_factor: 2.5        # Limit of the colours, times their mean gap.
+    colour_weights: [0.5, 1.0, 1.0]  # Grey, red-green and yellow-blue gaps.
+    colour_floor: 0.02        # Smallest limit, for the plain images.
+    band_level: 114           # Grey level of the bands, from 0 to 255.
+    strip_rows: 16            # Rows treated at a time by a core. It changes
+                              # the speed, not the result. 0 = no strips.
+  augment:                    # Only for the training images.
+    flip: 0.5                 # Chance to mirror an image.
+    zoom: [0.6, 1.3]          # Below 1 the view moves closer, above 1 away.
+    zoom_chance: 0.5          # Chance to zoom. Without a zoom, an image of
+                              # side 640 keeps its exact pixels.
+    brightness: 0.3           # Largest relative change.
+    contrast: 0.3
+    saturation: 0.4
+    visible_share: 0.25       # A box less visible than this is forgotten.
+
+model:
+  first_width: 8              # Channels of the first layer, which reads the
+                              # 640 x 640 pixels directly.
+  widths: [24, 32, 64, 96]    # Channels of the stem and of the three stages.
+  depths: [1, 2, 2]           # Mixing units in each stage.
+  kernels: [3, 5, 5]          # Side of the filters in each stage.
+  neck_kernel: 5              # Side of the filters of the pyramid (FPN).
+  shrink_kernel: 5            # Side of the filters that halve the maps.
+  hidden: 48                  # Hidden layer of the classifier.
+  max_detections: 100         # Boxes given for each image.
+  overlap_limit: 0.6          # Limit of the non-maximal suppression (NMS).
+  suppression_rounds: 5       # Rounds of the vectorised NMS.
+
+train:
+  epochs: 100
+  batch_size: 32
+  images_per_epoch: null      # A number makes shorter epochs. null means all.
+  learning_rate: 0.004
+  final_ratio: 0.02           # Last learning rate divided by the first one.
+  warmup_epochs: 1.0          # The learning rate rises during this time.
+  weight_decay: 0.01
+  gradient_limit: 10.0        # A larger gradient is scaled down.
+  average_decay: 0.9998       # The saved weights are a moving average.
+  momentum: 0.9               # Memory of the past gradients.
+  label_smoothing: 0.05       # Small doubt left in the class targets.
+  mixed_precision: true       # Only used on an NVIDIA graphics card.
+  device: auto                # auto, cpu or cuda.
+  seed: 0
+
+loss:
+  heat: 1.0                   # Importance of each error in the total.
+  size: 1.0
+  offset: 0.5
+  class_name: 0.5
+  level_limits: [96, 256]     # Longest side, in pixels, of the small and
+                              # of the medium objects. Above, it is large.
+  spread: 0.09                # Width of a warm zone, as a share of the box.
+  smallest_spread: 0.35       # Smallest width of a warm zone, in cells.
+  empty_power: 4.0            # Higher means more tolerance near a centre.
+  focus_power: 2.0            # Higher means less care for the easy cells.
+
+output:
+  folder: runs
+  name: cocov2
+  keep_checkpoints: 3         # Older checkpoints are deleted.
+  render_images: 8            # Images in each picture of samples or results.
