@@ -18,11 +18,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from picxel import engine  # noqa: E402
 from picxel.checkpoint import find_best  # noqa: E402
-from picxel.config import load_config  # noqa: E402
+from picxel.config import add_config_options, load_config  # noqa: E402
 from picxel.logs import get_logger, show_text, start_logs  # noqa: E402
 from picxel.model import Detector  # noqa: E402
 from picxel.preprocess import load_image  # noqa: E402
-from picxel.render import draw_boxes, name_boxes  # noqa: E402
+from picxel.render import class_colours, draw_boxes, name_boxes  # noqa: E402
 
 log = get_logger("predict")
 
@@ -54,7 +54,8 @@ def predict_file(
     texts = name_boxes(labels[order], scores[order], names)
     picture = Image.fromarray(image.permute(1, 2, 0).numpy())
     output = folder / f"{path.stem}_boxes.jpg"
-    draw_boxes(picture, boxes[order], labels[order], texts).save(output)
+    colours = class_colours(labels[order])
+    draw_boxes(picture, boxes[order], colours, texts).save(output)
     log.info(f"{len(texts)} objects were found in {path}. See {output}.")
     for text, box in zip(texts, boxes[order].round().astype(int).tolist()):
         show_text(f"  {text:<22} x {box[0]}-{box[2]}  y {box[1]}-{box[3]}")
@@ -68,13 +69,7 @@ def build_parser() -> argparse.ArgumentParser:
     """
     parser = argparse.ArgumentParser(description="Detect objects in photos.")
     parser.add_argument("images", type=Path, nargs="+", help="Photos to read.")
-    parser.add_argument(
-        "-c",
-        "--config",
-        type=Path,
-        default=Path("configs/cocov2.yaml"),
-        help="YAML file that says where the runs are.",
-    )
+    add_config_options(parser)
     parser.add_argument(
         "-w",
         "--weights",
@@ -85,7 +80,8 @@ def build_parser() -> argparse.ArgumentParser:
         "-t",
         "--threshold",
         type=float,
-        help="Smallest confidence. The default gave the best F1 in training.",
+        help="Smallest confidence. The default is eval.score_threshold, or "
+        "the one that gave the best F1 in training.",
     )
     parser.add_argument(
         "-o",
@@ -103,14 +99,16 @@ def predict_all(options: argparse.Namespace) -> None:
     Args:
         options: Options of the command line.
     """
-    config = load_config(options.config)
-    base = Path(config.output.folder) / config.output.name
-    device = engine.choose_device(config.train.device)
-    weights = options.weights or find_best(base)
-    detector, state = engine.load_detector(weights, device)
+    config = load_config(options.config, options.changes)
+    device = engine.choose_device(config.eval.device)
+    weights = options.weights or find_best(Path(config.output.folder))
+    detector, state = engine.load_detector(weights, device, config.model)
     threshold = options.threshold
     if threshold is None:
+        threshold = config.eval.score_threshold
+    if threshold is None:
         threshold = state["measures"]["threshold"]
+    engine.set_threads(config.train.threads)
     options.output.mkdir(parents=True, exist_ok=True)
     for path in options.images:
         predict_file(path, detector, state["names"], threshold, options.output)

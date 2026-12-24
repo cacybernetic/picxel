@@ -14,11 +14,12 @@ from picxel.model import (
     Detections,
     Detector,
     Postprocessor,
+    Preprocessor,
     list_cells,
     merge_layers,
     pair_overlaps,
+    stack_images,
 )
-from picxel.prepare import Preprocessor, stack_images
 
 
 def make_images() -> tuple[torch.Tensor, torch.Tensor]:
@@ -96,14 +97,14 @@ def test_merged_layers_give_the_same_maps() -> None:
     detector = make_detector(Config(), 80)
     channels = detector.preprocessor(images, sizes)
     # One pass in training mode gives real statistics to merge.
-    detector.train().network(channels)
-    usual = detector.eval().network(channels).flat()
+    detector.train().read_channels(channels)
+    usual = detector.eval().read_channels(channels).flat()
     merged = merge_layers(detector)
     assert not any(
         isinstance(layer, torch.nn.BatchNorm2d) for layer in merged.modules()
     )
     torch.testing.assert_close(
-        merged.network(channels).flat(), usual, atol=1e-4, rtol=1e-4
+        merged.read_channels(channels).flat(), usual, atol=1e-4, rtol=1e-4
     )
 
 
@@ -119,11 +120,11 @@ def make_clear_detector(images: torch.Tensor, sizes: torch.Tensor) -> Detector:
     """
     torch.manual_seed(0)
     detector = make_detector(Config(), 80).requires_grad_(False)
-    for head in detector.network.heads:
+    for head in detector.regressor.heads:
         head.weight.mul_(100)
-    detector.classifier.layers[2].weight.mul_(30)
+    detector.classifier.layers[3].weight.mul_(30)
     for _ in range(20):
-        detector.network(detector.preprocessor(images, sizes))
+        detector.read_channels(detector.preprocessor(images, sizes))
     return detector.eval()
 
 
@@ -150,10 +151,51 @@ def test_recorded_detector_gives_the_same_boxes() -> None:
 def test_pyramid_has_three_grids() -> None:
     """The network gives one grid for each range of sizes."""
     detector = make_detector(Config(), 80).eval()
-    features = detector.network(torch.zeros(1, 2, 640, 640))
+    features = detector.read_channels(torch.zeros(1, 2, 640, 640))
     sides = [grid.shape[2] for grid in features.grids]
     assert sides == [80, 40, 20]
     assert features.flat().shape[2] == len(detector.postprocessor.cells)
+
+
+def test_parts_have_their_own_name() -> None:
+    """The detector shows its six parts, in the order of the work."""
+    detector = make_detector(Config(), 80)
+    names = [type(part).__name__ for part in detector.children()]
+    assert names == [
+        "Preprocessor",
+        "Backbone",
+        "Neck",
+        "BoxRegressor",
+        "Classifier",
+        "Postprocessor",
+    ]
+
+
+def test_sizes_of_the_parts_follow_the_settings() -> None:
+    """Another neck, finer grids and a softer classifier work together."""
+    values = {
+        "model": {
+            "preprocess": {"input_size": 128},
+            "neck": {"channels": 24},
+            "backbone": {"stem_stride": 2},
+            "box_regressor": {"first_confidence": 0.5, "first_size": 4},
+            "classifier": {"hidden": 16, "dropout": 0.1, "leak": 0.1},
+        },
+    }
+    detector = make_detector(config_from_dict(values), 3).eval()
+    image = torch.zeros(1, 3, 128, 128, dtype=torch.uint8)
+    features = detector.read_channels(torch.zeros(1, 2, 128, 128))
+    found = detector(image, torch.tensor([[128, 128]]))
+    assert [grid.shape[2] for grid in features.grids] == [32, 16, 8]
+    assert detector.postprocessor.steps == (4, 8, 16)
+    assert found.boxes.shape == (1, 100, 4)
+    # The first weights are very small, so the first values stay visible.
+    assert features.grids[0][0, 0].sigmoid().mean().item() == pytest.approx(
+        0.5, abs=0.05
+    )
+    assert features.grids[0][0, 1].exp().mean().item() == pytest.approx(
+        4, abs=0.4
+    )
 
 
 def test_flat_order_matches_the_cells() -> None:
@@ -193,7 +235,7 @@ def test_overlaps_of_known_boxes() -> None:
 
 def test_wrong_input_size_is_refused() -> None:
     """The side must be a multiple of 64."""
-    config = config_from_dict({"data": {"preprocess": {"input_size": 600}}})
+    config = config_from_dict({"model": {"preprocess": {"input_size": 600}}})
     with pytest.raises(ValueError, match="multiple of 64"):
         make_detector(config, 80)
 
@@ -228,7 +270,7 @@ def test_onnx_gives_the_same_boxes(tmp_path: Path) -> None:
     with torch.no_grad():
         # One pass in training mode and stronger heads give clear differences
         # between the cells, as in a trained network.
-        for head in detector.network.heads:
+        for head in detector.regressor.heads:
             head.weight.mul_(30)
         for _ in range(20):
             detector(images, sizes)

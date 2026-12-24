@@ -6,6 +6,11 @@
 
 The next start reads the cache in a few seconds. The cache is built again when
 a file was added, removed or changed.
+
+The settings can limit the number of images. Without the cache above, only the
+images that are needed are then checked, and they have their own small cache:
+
+    limit = 500  -->  draw 500 names  -->  check them  -->  picxel_limited.npz
 """
 
 import hashlib
@@ -25,6 +30,7 @@ from tqdm import tqdm
 from picxel.logs import get_logger
 
 CACHE_NAME = "picxel_cache.npz"
+LIMITED_CACHE_NAME = "picxel_limited.npz"
 CACHE_VERSION = 2
 IMAGE_ENDINGS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 
@@ -43,6 +49,20 @@ class Rules(NamedTuple):
 
     class_count: int
     ignore_empty_boxes: bool = True
+
+
+class Choice(NamedTuple):
+    """Images to use among those that work.
+
+    Attributes:
+        keep_empty: Use the images that contain no object too.
+        limit: Largest number of images, or None to use them all.
+        seed: Number of the draw. The same number gives the same images.
+    """
+
+    keep_empty: bool = True
+    limit: int | None = None
+    seed: int = 0
 
 
 class Check(NamedTuple):
@@ -92,6 +112,67 @@ class ImageList:
     def labels(self, index: int) -> np.ndarray:
         """Return the boxes (n, 5) of one image."""
         return self.rows[self.starts[index] : self.starts[index + 1]]
+
+
+def pick_images(images: ImageList, places: np.ndarray) -> ImageList:
+    """Make a shorter list.
+
+    Args:
+        images: Images that work.
+        places: Numbers of the images to keep, in rising order.
+
+    Returns:
+        These images only, with their boxes.
+    """
+    nothing = np.zeros((0, 5), np.float32)
+    rows = [nothing, *(images.labels(place) for place in places)]
+    starts = np.cumsum([len(part) for part in rows])
+    return ImageList(
+        images.folder, images.paths[places], starts, np.concatenate(rows)
+    )
+
+
+def draw_number(name: str, seed: int) -> int:
+    """Give to an image a number that looks random but never changes.
+
+    The limit keeps the images with the smallest numbers. A higher limit
+    therefore only adds images, and a new file does not change the others.
+
+    Args:
+        name: File name of the image.
+        seed: Number of the draw.
+
+    Returns:
+        A number between 0 and 2 to the power 64.
+    """
+    code = hashlib.blake2b(f"{seed} {name}".encode(), digest_size=8)
+    return int.from_bytes(code.digest(), "big")
+
+
+def choose_images(images: ImageList, choice: Choice) -> ImageList:
+    """Keep the images that the settings ask for.
+
+    Args:
+        images: Images that work.
+        choice: Images to use.
+
+    Returns:
+        The images to use, in alphabetical order.
+    """
+    places = order = np.arange(len(images))
+    numbers = []
+    if not choice.keep_empty:
+        places = np.flatnonzero(np.diff(images.starts))
+    if choice.limit is not None and choice.limit < len(places):
+        numbers = [
+            draw_number(os.path.basename(os.fsdecode(path)), choice.seed)
+            for path in images.paths[places]
+        ]
+        order = np.argsort(np.array(numbers, dtype=np.uint64))
+        places = np.sort(places[order[: choice.limit]])
+    if len(places) == len(images):
+        return images
+    return pick_images(images, places)
 
 
 def list_files(folder: Path) -> dict[str, os.stat_result]:
@@ -248,17 +329,17 @@ def build_list(folder: Path, results: list[Check]) -> ImageList:
     return ImageList(folder, names, starts, np.concatenate(rows))
 
 
-def save_cache(images: ImageList, signature: str) -> None:
-    """Write the cache in the folder of the dataset.
+def save_cache(images: ImageList, path: Path, signature: str) -> None:
+    """Write a cache in the folder of the dataset.
 
     The file gets its final name at the end, so a stopped program never leaves
     half a cache.
 
     Args:
         images: Images that work.
+        path: File to write.
         signature: State of the dataset.
     """
-    path = images.folder / CACHE_NAME
     draft = path.with_name(f"{path.stem}.{os.getpid()}.tmp.npz")
     log = get_logger("filter")
     try:
@@ -276,17 +357,16 @@ def save_cache(images: ImageList, signature: str) -> None:
         log.warning(f"The cache {path} cannot be written: {error}")
 
 
-def load_cache(folder: Path, signature: str) -> ImageList | None:
-    """Read the cache if it matches the current state of the dataset.
+def load_cache(path: Path, signature: str) -> ImageList | None:
+    """Read a cache if it matches the current state of the dataset.
 
     Args:
-        folder: Folder that contains the cache.
+        path: File to read, in the folder of the dataset.
         signature: Current state of the dataset.
 
     Returns:
         The list of images, or None when the cache must be built again.
     """
-    path = folder / CACHE_NAME
     images = None
     if not path.exists():
         return None
@@ -294,7 +374,10 @@ def load_cache(folder: Path, signature: str) -> ImageList | None:
         with np.load(path, allow_pickle=False) as cache:
             if str(cache["signature"]) == signature:
                 images = ImageList(
-                    folder, cache["paths"], cache["starts"], cache["rows"]
+                    path.parent,
+                    cache["paths"],
+                    cache["starts"],
+                    cache["rows"],
                 )
     except (OSError, ValueError, KeyError, zipfile.BadZipFile) as error:
         get_logger("filter").warning(f"The cache cannot be read: {error}")
@@ -322,51 +405,114 @@ def report_refusals(results: list[Check]) -> None:
         )
 
 
+def check_until(
+    names: list[str], folder: Path, rules: Rules, workers: int, choice: Choice
+) -> list[Check]:
+    """Check only as many images as the settings ask for.
+
+    A refused image is replaced by the next one of the draw.
+
+    Args:
+        names: File names of the images.
+        folder: Folder that contains "images" and "labels".
+        rules: Rules of the filter.
+        workers: Number of processes that check the files.
+        choice: Images to use. Its limit is a number.
+
+    Returns:
+        One result per checked image, in alphabetical order.
+    """
+    order = sorted(names, key=lambda name: draw_number(name, choice.seed))
+    results = []
+    missing = choice.limit
+    while missing > 0 and len(results) < len(order):
+        results += check_all(
+            order[len(results) : len(results) + missing],
+            folder,
+            rules,
+            workers,
+        )
+        missing = choice.limit - sum(
+            not result.reason and (choice.keep_empty or len(result.rows) > 0)
+            for result in results
+        )
+    return sorted(results, key=lambda result: result.name)
+
+
 def check_folder(
-    folder: Path, names: list[str], rules: Rules, workers: int
+    folder: Path, names: list[str], rules: Rules, workers: int, choice: Choice
 ) -> ImageList:
-    """Check all the images of a folder and report the refusals.
+    """Check the images of a folder and report the refusals.
 
     Args:
         folder: Folder that contains "images" and "labels".
         names: File names of the images.
         rules: Rules of the filter.
         workers: Number of processes that check the files.
+        choice: Images to use. Without any limit, all of them are checked.
 
     Returns:
         The images that work.
     """
     log = get_logger("filter")
-    log.info(f"{len(names)} images of {folder} will be checked.")
-    results = check_all(names, folder, rules, workers)
+    results = []
+    if choice.limit is None:
+        log.info(f"{len(names)} images of {folder} will be checked.")
+        results = check_all(names, folder, rules, workers)
+    else:
+        log.info(f"{choice.limit} images of {folder} are needed.")
+        results = check_until(names, folder, rules, workers, choice)
     report_refusals(results)
     return build_list(folder, results)
 
 
-def load_images(folder: Path, rules: Rules, workers: int) -> ImageList:
-    """Return the images that work in one folder of the dataset.
+def describe_folder(folder: Path, rules: Rules) -> tuple[list[str], str]:
+    """List the images of a folder and summarise its state.
+
+    Args:
+        folder: Folder that contains "images" and "labels".
+        rules: Rules of the filter.
+
+    Returns:
+        File names of the images, in alphabetical order, and a text that
+        changes when any file or any rule changes.
+    """
+    images = list_files(folder / "images")
+    labels = list_files(folder / "labels")
+    names = [
+        name for name in images if Path(name).suffix.lower() in IMAGE_ENDINGS
+    ]
+    return names, compute_signature(images, labels, rules)
+
+
+def load_images(
+    folder: Path, rules: Rules, workers: int, choice: Choice = Choice()
+) -> ImageList:
+    """Return the images to use in one folder of the dataset.
 
     Args:
         folder: Folder that contains "images" and "labels".
         rules: Rules of the filter.
         workers: Number of processes that check the files.
+        choice: Images to use among those that work.
 
     Returns:
-        The images that work, read in the cache when it is still valid.
+        The images to use, read in a cache when it is still valid.
     """
-    files = list_files(folder / "images")
-    signature = compute_signature(
-        files, list_files(folder / "labels"), rules
-    )
-    names = [
-        name for name in files if Path(name).suffix.lower() in IMAGE_ENDINGS
-    ]
-    log = get_logger("filter")
-    images = load_cache(folder, signature)
+    names, signature = describe_folder(folder, rules)
+    path = folder / CACHE_NAME
+    images = load_cache(path, signature)
+    if images is None and choice.limit is not None:
+        path = folder / LIMITED_CACHE_NAME
+        signature = f"{signature} {tuple(choice)}"
+        images = load_cache(path, signature)
     if images is None:
-        images = check_folder(folder, names, rules, workers)
-        save_cache(images, signature)
+        images = check_folder(folder, names, rules, workers, choice)
+        save_cache(images, path, signature)
+    images = choose_images(images, choice)
     if not len(images):
         raise ValueError(f"No image works in {folder}.")
-    log.info(f"{len(images)} of {len(names)} images work in {folder}.")
+    get_logger("filter").info(
+        f"{len(images)} of the {len(names)} images of {folder} are used."
+    )
     return images

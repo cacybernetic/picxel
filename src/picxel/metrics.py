@@ -97,6 +97,25 @@ def match_image(result: ImageResult) -> tuple[np.ndarray, np.ndarray]:
     return order, correct
 
 
+def mark_correct(result: ImageResult) -> np.ndarray:
+    """Say which found boxes of one image are correct.
+
+    A box is correct when it has the class of a true box and overlaps it by
+    at least 0.5. This is the rule of the mAP@0.5. A second box on the same
+    object is wrong.
+
+    Args:
+        result: Found boxes and true boxes of one image.
+
+    Returns:
+        A mark (D,) for each found box, in the order of the result.
+    """
+    order, correct = match_image(result)
+    marks = np.zeros(len(order), dtype=bool)
+    marks[order] = correct[:, 0]
+    return marks
+
+
 def average_precision(correct: np.ndarray, true_count: int) -> np.ndarray:
     """Compute the average precision of one class.
 
@@ -122,14 +141,18 @@ def average_precision(correct: np.ndarray, true_count: int) -> np.ndarray:
 
 
 def best_balance(
-    scores: np.ndarray, correct: np.ndarray, true_count: int
+    scores: np.ndarray,
+    correct: np.ndarray,
+    true_count: int,
+    threshold: float | None = None,
 ) -> dict[str, float]:
-    """Find the confidence limit with the best F1, at an overlap of 0.5.
+    """Measure the boxes above a confidence limit, at an overlap of 0.5.
 
     Args:
         scores: Confidence of all the boxes, in falling order (D,).
         correct: Mark of each box at the overlap limit of 0.5 (D,).
         true_count: Number of true boxes.
+        threshold: Confidence limit, or None to find the one with the best F1.
 
     Returns:
         The precision, the recall, the F1 and the confidence limit.
@@ -137,16 +160,19 @@ def best_balance(
     empty = {"precision": 0.0, "recall": 0.0, "f1": 0.0, "threshold": 0.5}
     hits = correct.cumsum()
     place = 0
-    if not len(scores) or not hits[-1]:
+    if threshold is not None:
+        empty["threshold"] = threshold
+        hits = hits[scores >= threshold]
+    if not len(hits) or not hits[-1]:
         return empty
     # F1 = 2 x hits / (found boxes + true boxes).
-    balance = 2 * hits / (np.arange(1, len(scores) + 1) + true_count)
-    place = int(balance.argmax())
+    balance = 2 * hits / (np.arange(1, len(hits) + 1) + true_count)
+    place = int(balance.argmax()) if threshold is None else len(hits) - 1
     return {
         "precision": float(hits[place] / (place + 1)),
         "recall": float(hits[place] / true_count),
         "f1": float(balance[place]),
-        "threshold": float(scores[place]),
+        "threshold": float(scores[place]) if threshold is None else threshold,
     }
 
 
@@ -172,13 +198,17 @@ def sort_matches(
 
 
 def measure(
-    results: list[ImageResult], class_count: int
+    results: list[ImageResult],
+    class_count: int,
+    threshold: float | None = None,
 ) -> tuple[dict[str, float], np.ndarray]:
     """Compute all the measures over a list of images.
 
     Args:
         results: Found boxes and true boxes of each image.
         class_count: Number of classes.
+        threshold: Smallest confidence for the precision and the recall, or
+            None to use the one that gives the best F1.
 
     Returns:
         The global measures, and the average precision (class_count, 10) of
@@ -193,7 +223,9 @@ def measure(
             correct[labels == number], counts[number]
         )
     present = table[counts > 0]
-    measures = best_balance(scores, correct[:, 0], int(counts.sum()))
+    measures = best_balance(
+        scores, correct[:, 0], int(counts.sum()), threshold
+    )
     measures["map50"] = float(present[:, 0].mean()) if len(present) else 0.0
     measures["map"] = float(present.mean()) if len(present) else 0.0
     return measures, table

@@ -23,7 +23,7 @@ from torch import Tensor
 # Python must know the "src" folder to find picxel when this file is run alone.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from picxel.prepare import Preprocessor, stack_images  # noqa: E402
+from picxel.model import Preprocessor, stack_images  # noqa: E402
 
 # This drawing mode writes files and does not need any window.
 matplotlib.use("Agg")

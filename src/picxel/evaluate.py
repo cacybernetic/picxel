@@ -13,6 +13,7 @@ Example:
 """
 
 import argparse
+import copy
 import csv
 import sys
 from pathlib import Path
@@ -24,20 +25,29 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from picxel import engine, render  # noqa: E402
 from picxel.checkpoint import find_best  # noqa: E402
-from picxel.config import Config, load_config  # noqa: E402
+from picxel.config import (  # noqa: E402
+    Config,
+    add_config_options,
+    load_config,
+)
 from picxel.dataset import (  # noqa: E402
     DetectionDataset,
     EpochSampler,
     allow_many_files,
     build_loader,
     read_class_names,
+    read_test_images,
 )
 from picxel.history import describe_speed  # noqa: E402
 from picxel.logs import get_logger, show_text, start_logs  # noqa: E402
 from picxel.loss import LOSS_NAMES, DetectionLoss  # noqa: E402
-from picxel.metrics import MEASURE_NAMES, measure  # noqa: E402
+from picxel.metrics import (  # noqa: E402
+    MEASURE_NAMES,
+    ImageResult,
+    measure,
+)
 from picxel.model import Detector  # noqa: E402
-from picxel.scan import ImageList, Rules, load_images  # noqa: E402
+from picxel.scan import ImageList  # noqa: E402
 
 log = get_logger("test")
 
@@ -53,20 +63,24 @@ def show_samples(
 
     Args:
         dataset: Test images.
-        detector: Detector whose preprocessor is shown, on the processor.
+        detector: Detector whose preprocessor is shown.
         names: Names of the classes.
         count: Number of images to draw.
-        folder: Folder that receives the pictures.
+        folder: Folder of the run. The pictures go to its folder "samples".
     """
+    if count == 0:
+        return
     places = np.linspace(0, len(dataset) - 1, min(count, len(dataset)))
     render.save_samples(
         dataset,
         places.astype(int).tolist(),
-        detector.preprocessor,
+        copy.deepcopy(detector.preprocessor).cpu(),
         names,
-        folder / "samples_test",
+        folder / "samples" / "samples_test",
     )
-    log.info(f"The samples were drawn in {folder}. Look at them first.")
+    log.info(
+        f"The samples were drawn in {folder / 'samples'}. Look at them first."
+    )
 
 
 def detect_all(
@@ -76,21 +90,23 @@ def detect_all(
 
     Args:
         dataset: Test images.
-        detector: Trained detector.
+        detector: Trained detector, already on the device of "eval.device".
         config: All the settings.
 
     Returns:
         The mean errors, the speed and the boxes of each image.
     """
     settings = config.train
-    device = engine.choose_device(settings.device)
+    size, workers = settings.loader.batch_size, settings.loader.workers
+    device = engine.choose_device(config.eval.device)
     order = EpochSampler(np.arange(len(dataset)), None, False, 0)
-    loader = build_loader(
-        dataset, order, settings.batch_size, config.data.workers, False
-    )
-    criterion = DetectionLoss(config.loss, settings.label_smoothing)
     return engine.run_detection(
-        detector.to(device), criterion.to(device), loader, device, "Test"
+        detector,
+        DetectionLoss(settings.loss).to(device),
+        build_loader(dataset, order, size, workers, False),
+        device,
+        "Test",
+        config.eval.score_minimum,
     )
 
 
@@ -140,6 +156,7 @@ def measure_groups(
     used: set[str],
     names: list[str],
     folder: Path,
+    threshold: float | None = None,
 ) -> dict[str, dict[str, float]]:
     """Measure the whole test set, then the images never used before.
 
@@ -149,6 +166,8 @@ def measure_groups(
         used: File names of the validation images.
         names: Names of the classes.
         folder: Folder that receives the table of the classes.
+        threshold: Smallest confidence for the precision and the recall, or
+            None to use the one that gives the best F1.
 
     Returns:
         The measures of each group, under its title.
@@ -158,10 +177,11 @@ def measure_groups(
         for image in result.images
         if images.path(image.index).name not in used
     ]
-    measures, table = measure(result.images, len(names))
+    measures, table = measure(result.images, len(names), threshold)
     groups = {f"all ({len(result.images)})": measures}
     if unseen and len(unseen) < len(result.images):
-        groups[f"unseen ({len(unseen)})"] = measure(unseen, len(names))[0]
+        measures = measure(unseen, len(names), threshold)[0]
+        groups[f"unseen ({len(unseen)})"] = measures
     save_classes(table, names, folder / "classes.csv")
     return groups
 
@@ -189,38 +209,77 @@ def save_report(
     show_text(text)
 
 
+def draw_results(
+    dataset: DetectionDataset,
+    images: list[ImageResult],
+    detector: Detector,
+    names: list[str],
+    threshold: float,
+    path: Path,
+    count: int,
+) -> None:
+    """Draw what the detector finds on some test images.
+
+    Args:
+        dataset: Test images.
+        images: Found and true boxes of all the test images.
+        detector: Detector whose preprocessor places the images.
+        names: Names of the classes.
+        threshold: Smallest confidence of the boxes to draw.
+        path: File to write.
+        count: Number of images to draw. They are spread over the test set.
+    """
+    if count == 0:
+        return
+    render.save_results(
+        dataset,
+        images[:: max(len(images) // count, 1)][:count],
+        names,
+        threshold,
+        copy.deepcopy(detector.preprocessor).cpu(),
+        path,
+    )
+
+
 def evaluate(config: Config, weights: Path, folder: Path) -> None:
     """Evaluate one file of weights.
 
     Args:
         config: All the settings.
         weights: File best.pt written by the training.
-        folder: Folder that receives the results.
+        folder: Folder "evaluation" of the run, which receives the report.
+            The pictures join those of the training, in the run.
     """
-    root = Path(config.data.root)
-    names = read_class_names(root)
-    detector, state = engine.load_detector(weights, engine.CPU)
+    data, settings = config.data, config.eval
+    names = read_class_names(Path(data.classes_file))
+    detector, state = engine.load_detector(
+        weights, engine.choose_device(settings.device), config.model
+    )
     if state["names"] != names:
         raise ValueError("The weights were trained with other classes.")
     log.info(f"The weights are {weights}, from epoch {state['epoch']}.")
-    images = load_images(
-        root / config.data.test,
-        Rules(len(names), config.data.ignore_empty_boxes),
-        config.data.workers,
-    )
+    images = read_test_images(data, len(names), config.train.loader.workers)
     dataset = DetectionDataset(images, None, 0)
-    count = config.output.render_images
-    show_samples(dataset, detector, names, count, folder)
+    show_samples(
+        dataset, detector, names, data.sample_pictures, folder.parent
+    )
     result = detect_all(dataset, detector, config)
-    used = set(state["validation"])
-    groups = measure_groups(result, images, used, names, folder)
-    render.save_results(
+    groups = measure_groups(
+        result,
+        images,
+        set(state["validation"]),
+        names,
+        folder,
+        settings.score_threshold,
+    )
+    draw_results(
         dataset,
-        result.images[:: max(len(images) // count, 1)][:count],
+        result.images,
+        detector,
         names,
         next(iter(groups.values()))["threshold"],
-        detector.preprocessor.cpu(),
-        folder / "results.jpg",
+        folder.parent / "renders" / "test_results.jpg",
+        settings.examples,
     )
     save_report(result, groups, folder)
 
@@ -232,13 +291,7 @@ def build_parser() -> argparse.ArgumentParser:
         Parser that reads the settings file and the weights.
     """
     parser = argparse.ArgumentParser(description="Evaluate the detector.")
-    parser.add_argument(
-        "-c",
-        "--config",
-        type=Path,
-        default=Path("configs/cocov2.yaml"),
-        help="YAML file with the settings.",
-    )
+    add_config_options(parser)
     parser.add_argument(
         "-w",
         "--weights",
@@ -254,13 +307,13 @@ def start_evaluation(options: argparse.Namespace) -> None:
     Args:
         options: Options of the command line.
     """
-    config = load_config(options.config)
-    base = Path(config.output.folder) / config.output.name
-    weights = options.weights or find_best(base)
+    config = load_config(options.config, options.changes)
+    weights = options.weights or find_best(Path(config.output.folder))
     folder = weights.parent / "evaluation"
     folder.mkdir(exist_ok=True)
     start_logs(folder / "evaluate.log")
     allow_many_files()
+    engine.set_threads(config.train.threads)
     evaluate(config, weights, folder)
 
 

@@ -1,12 +1,10 @@
 """Rules that change during the training: learning rate and averages.
 
-    learning rate
-      ^    ______
-      |   /      \\__
-      |  /          \\___
-      | /               \\____
-      +-------------------------> epochs
-       rise   slow fall
+    optimizer.learning_rate          .--.
+                                    /    `--.
+                                   /         `--._
+    warmup_start_learning_rate ---'               `---.___  min_learning_rate
+                                   <warm-up><--- cosine --->
 """
 
 import math
@@ -29,15 +27,15 @@ def learning_rate_at(progress: float, settings: TrainConfig) -> float:
         A rate that rises during the warm-up, then follows half a wave down
         to its final value.
     """
-    warmup = min(settings.warmup_epochs, settings.epochs / 2)
+    top, plan = settings.optimizer.learning_rate, settings.scheduler
+    warmup = min(plan.warmup_epochs, settings.epochs / 2)
     length = max(settings.epochs - warmup, 1e-9)
     share = min(max(progress - warmup, 0) / length, 1)
     wave = (1 + math.cos(math.pi * share)) / 2
-    factor = settings.final_ratio + (1 - settings.final_ratio) * wave
+    start, end = plan.warmup_start_learning_rate, plan.min_learning_rate
     if progress < warmup:
-        # The first step already learns a little.
-        factor = 0.02 + 0.98 * progress / warmup
-    return settings.learning_rate * factor
+        return start + (top - start) * progress / warmup
+    return end + (top - end) * wave
 
 
 def average_weights(decay: float) -> Callable[[list, list, int], None]:

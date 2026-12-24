@@ -14,6 +14,7 @@ from pathlib import Path
 import torch
 
 from picxel.logs import get_logger
+from picxel.upgrade import upgrade_state
 
 
 def list_runs(base: Path) -> list[Path]:
@@ -93,19 +94,21 @@ def save_state(state: dict, path: Path) -> None:
     draft.replace(path)
 
 
-def save_checkpoint(state: dict, run: Path, epoch: int, keep: int) -> None:
+def save_checkpoint(
+    state: dict, run: Path, epoch: int, keep: int | None
+) -> None:
     """Save the state of one epoch and delete the oldest checkpoints.
 
     Args:
         state: Values to save.
         run: Folder of the run.
         epoch: Number of the epoch.
-        keep: Number of checkpoints to keep.
+        keep: Number of checkpoints to keep, or None to keep them all.
     """
     log = get_logger("checkpoint")
     save_state(state, run / "checkpoints" / f"epoch_{epoch:04d}.pt")
     log.info(f"The checkpoint of epoch {epoch} was saved successfully.")
-    for old in list_checkpoints(run)[:-keep]:
+    for old in list_checkpoints(run)[: -keep if keep else 0]:
         old.unlink(missing_ok=True)
         log.debug(f"The old checkpoint {old.name} was deleted.")
 
@@ -120,7 +123,9 @@ def load_state(path: Path) -> dict:
         The saved values, on the processor.
     """
     # This mode only accepts plain values, so a file cannot run any code.
-    return torch.load(path, map_location="cpu", weights_only=True)
+    return upgrade_state(
+        torch.load(path, map_location="cpu", weights_only=True)
+    )
 
 
 def load_newest(run: Path) -> dict | None:

@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from picxel.config import Config
+from picxel.config import Config, LossConfig
 from picxel.engine import make_detector
 from picxel.loss import DetectionLoss, box_error, build_targets
 from picxel.model import Features
@@ -51,11 +51,11 @@ def perfect_features(
     Returns:
         The features of a batch of two images.
     """
-    config = Config()
+    widths = Config().model.backbone.channels[2:]
     grids = [torch.zeros(2, 5, side, side) for side in (80, 40, 20)]
     levels = [
         torch.zeros(2, width, side, side)
-        for width, side in zip(config.model.widths[1:], (40, 20, 10))
+        for width, side in zip(widths, (40, 20, 10))
     ]
     for grid, step, box, owner in zip(grids, (8, 16, 32), truth[0], truth[2]):
         grid[:, 0] = -20
@@ -67,7 +67,7 @@ def test_each_size_goes_to_its_grid() -> None:
     """The three sizes use the three grids of the pyramid."""
     boxes, _, owners = make_truth()
     detector = make_detector(Config(), 80)
-    targets = build_targets(boxes, owners, 2, detector, Config().loss)
+    targets = build_targets(boxes, owners, 2, detector, LossConfig())
     centres = (targets.heat == 1).nonzero()
     lengths = detector.postprocessor.cells[centres[:, 1], 2]
     assert targets.heat.shape == (2, 8400)
@@ -81,7 +81,8 @@ def test_perfect_answers_give_no_error() -> None:
     truth = make_truth()
     features = perfect_features(truth)
     detector = make_detector(Config(), 80)
-    errors = DetectionLoss(Config().loss, 0.0)(detector, features, truth)
+    criterion = DetectionLoss(LossConfig(label_smoothing=0))
+    errors = criterion(detector, features, truth)
     assert errors[1].item() < 0.01
     assert errors[2].item() < 1e-4
     assert errors[3].item() < 1e-4
@@ -109,9 +110,25 @@ def test_empty_images_are_accepted() -> None:
         torch.zeros(0, dtype=torch.long),
         torch.zeros(0, dtype=torch.long),
     )
-    features = detector.network(torch.rand(2, 2, 640, 640))
-    errors = DetectionLoss(Config().loss, 0.05)(detector, features, truth)
+    features = detector.read_channels(torch.rand(2, 2, 640, 640))
+    errors = DetectionLoss(LossConfig())(detector, features, truth)
     errors[0].backward()
+    assert errors.isfinite().all()
+
+
+@pytest.mark.parametrize(
+    "settings",
+    (LossConfig(box_radius=0), LossConfig(box_radius=2, box_jitter=0.2)),
+)
+def test_optional_targets(settings: LossConfig) -> None:
+    """The number of learning cells and their moves follow the settings."""
+    truth = make_truth()
+    detector = make_detector(Config(), 80).train()
+    features = perfect_features(truth)
+    targets = build_targets(truth[0], truth[2], 2, detector, settings)
+    errors = DetectionLoss(settings)(detector, features, truth)
+    assert len(targets.places) == 3 * (2 * settings.box_radius + 1) ** 2
+    assert targets.weights.sum().item() == pytest.approx(3)
     assert errors.isfinite().all()
 
 

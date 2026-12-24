@@ -1,79 +1,291 @@
-# Settings of the picxel detector on the COCO v2 dataset.
+# These are the settings of the experiment on the COCO v2 dataset.
+# Every value can also be changed from the command line, for example with
+# "--set train.epochs=5" or "--set train.optimizer.learning_rate=0.002".
 #
-# Every key has a default value in src/picxel/config.py. A misspelt key stops
+# Every key has a default value in "src/picxel/config.py". A misspelt key stops
 # the program with a clear message.
 
 data:
-  root: /home/dr_mokira/Datasets/cocov2
-  train: train                # Folder with "images" and "labels".
-  test: test                  # Folder with "images" and "labels".
-  ignore_empty_boxes: true    # false refuses the image of an empty box.
-  validation_images: 1000     # Images drawn from the test set for validation.
-  workers: 4                  # Processes that read the images.
-  preprocess:
-    input_size: 640           # Side of the square that receives each image.
-    reduction: 1              # The network receives 640 / 1 = 640 x 640.
-    colour_reduction: 1       # The colours are also measured in 640 x 640.
-    edge_factor: 2.0          # Limit of the edges, times their mean strength.
-    colour_factor: 2.5        # Limit of the colours, times their mean gap.
-    colour_weights: [0.5, 1.0, 1.0]  # Grey, red-green and yellow-blue gaps.
-    colour_floor: 0.02        # Smallest limit, for the plain images.
-    band_level: 114           # Grey level of the bands, from 0 to 255.
-    strip_rows: 16            # Rows treated at a time by a core. It changes
-                              # the speed, not the result. 0 = no strips.
-  augment:                    # Only for the training images.
-    flip: 0.5                 # Chance to mirror an image.
-    zoom: [0.6, 1.3]          # Below 1 the view moves closer, above 1 away.
-    zoom_chance: 0.5          # Chance to zoom. Without a zoom, an image of
-                              # side 640 keeps its exact pixels.
-    brightness: 0.3           # Largest relative change.
+  # This file gives the names of the classes, and so the number of outputs of the
+  # classifier. Both folders below must number the classes in this way.
+  classes_file: /home/dr_mokira/Datasets/cocov2/data.yaml
+  # Each of these two folders holds "images" and "labels".
+  train_data: /home/dr_mokira/Datasets/cocov2/train
+  test_data: /home/dr_mokira/Datasets/cocov2/test
+  # The largest number of images taken in each folder. null takes them all. A
+  # number such as 1000 makes a short trial: the images are drawn at random once,
+  # and the same ones come back at every epoch and at every start. Give another
+  # "output.folder" to a trial, so that it never continues the real training.
+  max_train_samples: 16384
+  # This limit also applies to the validation, which takes its share below.
+  max_test_samples: 1024
+  # The validation uses this share of the test images, a number between 0 and 1.
+  # The final test measures all the test images, and then those that the
+  # validation never used.
+  val_from_test: 0.2
+  # The same number always draws the same images, for the validation and for the
+  # two limits above.
+  split_seed: 0
+  # At the start of a training or of a final test, this number of images of each
+  # group is drawn as the model receives it, in the folder "samples" of the run.
+  # Write 0 to draw nothing.
+  sample_pictures: 8
+
+  augment:
+    # Only the training uses this section. These values make a new photo of each
+    # image before any preprocessing.
+    # The chance to mirror an image from left to right.
+    flip_probability: 0.5
+    # The zoom. 0.77 shows the objects smaller, and 1.67 shows them larger.
+    scale: [0.77, 1.67]
+    # The chance to zoom. Without a zoom, an image of side 640 keeps its exact
+    # pixels and is read faster. 0 never resizes an image of side 640.
+    scale_probability: 0.5
+    # A random widening of each image. [1, 1] never stretches anything.
+    stretch: [1.0, 1.0]
+    # The largest slant, in degrees, as in italic writing: the upright lines lean,
+    # and the level lines stay level. 0 switches it off.
+    shear: 0.0
+    # The largest change of the light, of the contrast and of the strength of the
+    # colours. 0.3 means up to 30 % less or more.
+    brightness: 0.3
     contrast: 0.3
     saturation: 0.4
-    visible_share: 0.25       # A box less visible than this is forgotten.
+    # The largest grain, as a share of the full light. 0.06 is already strong. It
+    # makes the reading slower, and 0 switches it off.
+    noise: 0.0
+    # The chance to exchange dark and light.
+    invert_probability: 0.0
+    # Some images lose their details, as when a small photo is enlarged. The factor
+    # says how many times smaller the photo was. A probability of 0 switches it off.
+    blur_probability: 0.0
+    blur_factor: [2.0, 4.5]
+    # After a zoom, a box of which less than this share is still visible is
+    # forgotten.
+    visible_share: 0.25
 
+  # At the start, the images of both folders are checked. Those which are damaged,
+  # have no label file or have a wrong label are left out. Each folder keeps the
+  # list of the images which work in "picxel_cache.npz". When this list does not
+  # exist yet, a limit above checks only the images that it needs.
+  filter:
+    # false also leaves out the images whose label file is empty.
+    keep_empty: true
+    # true forgets a box without any area and keeps its image. false refuses the
+    # whole image.
+    ignore_empty_boxes: true
+
+# Each part of the detector has its own section, in the order of the work:
+#
+#   preprocess --> backbone --> neck --> box_regressor --> classifier
+#                                                              |
+#                                         boxes <-- postprocess
+#
 model:
-  first_width: 8              # Channels of the first layer, which reads the
-                              # 640 x 640 pixels directly.
-  widths: [24, 32, 64, 96]    # Channels of the stem and of the three stages.
-  depths: [1, 2, 2]           # Mixing units in each stage.
-  kernels: [3, 5, 5]          # Side of the filters in each stage.
-  neck_kernel: 5              # Side of the filters of the pyramid (FPN).
-  shrink_kernel: 5            # Side of the filters that halve the maps.
-  hidden: 48                  # Hidden layer of the classifier.
-  max_detections: 100         # Boxes given for each image.
-  overlap_limit: 0.6          # Limit of the non-maximal suppression (NMS).
-  suppression_rounds: 5       # Rounds of the vectorised NMS.
+  # The largest number of objects found in one image. The classifier names each of
+  # them and the postprocessor removes the copies, so this number serves both.
+  max_detections: 100
+
+  # The preprocessor is the first part of the model, so the ONNX file contains it
+  # too. It turns each image into a shape channel and a colour channel.
+  preprocess:
+    # The side of the square that receives each image. An image whose longest side
+    # already has this size is not resized at all.
+    input_size: 640
+    # The network receives a square of side "input_size / reduction". 1 keeps the
+    # full size of 640 x 640.
+    reduction: 1
+    # The grey level of the bands around an image that is not square, from 0 to 255.
+    band_level: 114
+    # The number of rows that a core of the processor treats at a time. It must
+    # divide 64. It changes the speed, not the result. 0 works without strips.
+    strip_rows: 16
+    # The first channel shows the shapes: Sobel filter on the grey image, then one
+    # limit for the whole image.
+    shape:
+      # An edge is kept above this number of times the mean strength of its image. A
+      # larger number keeps fewer edges.
+      edge_factor: 2.0
+    # The second channel shows the rare colours: distance of each pixel to the mean
+    # colour of its image.
+    colour:
+      # 1 measures the colours in 640 x 640 too. A larger number measures them on a
+      # smaller square.
+      reduction: 1
+      # A colour is fully distinct from this number of times the mean distance.
+      factor: 2.5
+      # The importance of the grey, red-green and yellow-blue differences.
+      weights: [0.5, 1.0, 1.0]
+      # The smallest limit of the distances. It protects the plain images.
+      floor: 0.02
+
+  # The backbone describes the image with maps that are smaller and smaller. Its
+  # lists give one number for each of its four stages, and each stage halves the
+  # maps. "channels" has one more number at the start, for the first layer.
+  backbone:
+    channels: [8, 24, 32, 64, 96]
+    # The number of mixing units in each stage.
+    blocks: [0, 1, 2, 2]
+    # The side of the filters of these units, in each stage.
+    kernels: [3, 3, 5, 5]
+    # The side of the filter that halves the maps, in each stage.
+    shrink_kernels: [3, 5, 5, 5]
+    # The first layer reads the 640 x 640 pixels directly, by squares of 4 x 4. 2
+    # gives grids twice as fine, but the network then needs about four times more
+    # operations.
+    stem_stride: 4
+
+  # The neck (FPN) joins the three last maps of the backbone. It gives three
+  # results, for the small, the medium and the large objects.
+  neck:
+    channels: 32
+    # The side of its filters.
+    kernel: 5
+
+  # The box regressor reads the three results of the neck. It says where an object
+  # stands, and it gives its bounding box. Its size follows "neck.channels".
+  box_regressor:
+    # Both values only serve at the start of a new training. Each cell first
+    # believes with this confidence that it holds an object. A small number avoids
+    # thousands of false objects in the first batches.
+    first_confidence: 0.01
+    # The width and the height of the first boxes, in cells of their grid.
+    first_size: 7.4
+
+  # The classifier names the objects. It runs once for each object found.
+  classifier:
+    # Its neurons. Each one costs operations for every place of "max_detections".
+    hidden: 48
+    # During the training only, this share of the neurons is switched off at
+    # random, so the model cannot rely on a few of them. 0 switches this off.
+    dropout: 0.1
+    # A silent neuron still passes this share of its number, so it can learn
+    # again. 0 passes nothing.
+    leak: 0.0
+
+  # The postprocessor turns the best cells into boxes and removes the copies (NMS).
+  # These values can change after the training.
+  postprocess:
+    # Two boxes of one class that overlap more than this describe the same object,
+    # so the weaker one is removed.
+    nms_iou: 0.6
+    # The rounds of this removal, which treats all the boxes at once.
+    nms_rounds: 5
 
 train:
-  epochs: 100
-  batch_size: 32
-  images_per_epoch: null      # A number makes shorter epochs. null means all.
-  learning_rate: 0.004
-  final_ratio: 0.02           # Last learning rate divided by the first one.
-  warmup_epochs: 1.0          # The learning rate rises during this time.
-  weight_decay: 0.01
-  gradient_limit: 10.0        # A larger gradient is scaled down.
-  average_decay: 0.9998       # The saved weights are a moving average.
-  momentum: 0.9               # Memory of the past gradients.
-  label_smoothing: 0.05       # Small doubt left in the class targets.
-  mixed_precision: true       # Only used on an NVIDIA graphics card.
-  device: auto                # auto, cpu or cuda.
-  seed: 0
+  # Where the model learns, and where it is validated after each epoch. "auto"
+  # takes the graphics card when PyTorch sees one, and the processor when it sees
+  # none. "cpu" always takes the processor. "cuda" (or "rocm", which means the
+  # same) takes the card, and the program stops when there is none.
+  device: auto
+  epochs: 60
+  # A number makes shorter epochs, with other images each time. null reads all the
+  # images at each epoch, or all those that "data.max_train_samples" allows.
+  images_per_epoch: null
+  # The number of cores of the processor that compute. null lets PyTorch choose.
+  threads: 4
+  # The first number of all the random choices of the training.
+  seed: 42
+  # Shorter numbers make the training faster, but only on a graphics card.
+  mixed_precision: true
 
-loss:
-  heat: 1.0                   # Importance of each error in the total.
-  size: 1.0
-  offset: 0.5
-  class_name: 0.5
-  level_limits: [96, 256]     # Longest side, in pixels, of the small and
-                              # of the medium objects. Above, it is large.
-  spread: 0.09                # Width of a warm zone, as a share of the box.
-  smallest_spread: 0.35       # Smallest width of a warm zone, in cells.
-  empty_power: 4.0            # Higher means more tolerance near a centre.
-  focus_power: 2.0            # Higher means less care for the easy cells.
+  # How the images are served to the model. The tests use this section too.
+  loader:
+    batch_size: 16
+    # This number of helpers prepare the images while the model works.
+    workers: 4
+
+  # AdamW, the method which corrects the model after each batch.
+  optimizer:
+    # Use a lower value, such as 0.001, when "start_from" names a saved model.
+    learning_rate: 0.004
+    weight_decay: 0.01
+    # The share of the past corrections that is kept in each new one.
+    momentum: 0.9
+    # A larger correction is scaled down to this length.
+    gradient_limit: 10.0
+
+  # The scheduler changes the learning rate at every batch. It rises during the
+  # warm-up, then it falls slowly along a cosine, down to the minimum.
+  #
+  #   optimizer.learning_rate          .--.
+  #                                   /    `--.
+  #                                  /         `--._
+  #   warmup_start_learning_rate ---'               `---.___  min_learning_rate
+  #                                  <warm-up><--- cosine --->
+  #
+  scheduler:
+    # The number of epochs of the warm-up. 0 starts directly at the highest rate.
+    warmup_epochs: 3.0
+    # The learning rate of the first batch. 0 starts from nothing.
+    warmup_start_learning_rate: 0.00008
+    # The lowest learning rate, reached at the last batch of "train.epochs".
+    min_learning_rate: 0.00008
+
+  # The smooth copy of the model (EMA), which is the one validated and saved.
+  ema:
+    # A lower value follows the model more closely. An epoch has 3637 batches, and
+    # 0.9998 averages about the last 5000.
+    decay: 0.9998
+
+  loss:
+    # The weight of each of the four errors in the total: is there an object, how
+    # large is its box, where is its exact centre, and what is it?
+    heat: 1.0
+    size: 1.0
+    offset: 0.5
+    class: 0.5
+    # The longest side, in pixels, of the small and of the medium objects. Above the
+    # second number, an object is large. Each size has its own grid.
+    level_limits: [96, 256]
+    # The width of the warm zone around each centre, as a share of the box, and its
+    # smallest width, in cells.
+    spread: 0.09
+    smallest_spread: 0.35
+    # A higher number forgives more the warm cells that are close to a centre.
+    empty_power: 4.0
+    # A higher number gives less importance to the easy cells.
+    focus_power: 2.0
+    # The cells around each centre also learn its box: 1 means the 8 neighbours.
+    # It gives more exact boxes. 0 switches it off.
+    box_radius: 1
+    # The classifier looks a little beside the true centre during the training. 0.1
+    # moves it by up to a tenth of the box. 0 switches it off.
+    box_jitter: 0.0
+    # A small doubt is kept on each true name, so the model is not too sure.
+    label_smoothing: 0.05
+
+  checkpoint:
+    # true continues the newest run of the output folder. When this run holds no
+    # checkpoint, a new training starts. false always starts a new run, like the
+    # option "--new-run".
+    resume: true
+    # null starts a new training from random numbers. The path of a saved "best.pt"
+    # starts it from that model instead. A checkpoint to continue comes first.
+    start_from: null
+    # A checkpoint is saved at every epoch. Only this number of the newest ones is
+    # kept, and the older ones are deleted. Write "null" to keep them all.
+    keep: 3
+    # The best model is chosen with this value, which can be "map50" or "map50_95".
+    best_metric: map50_95
+
+eval:
+  # Where the model computes in "evaluate.py" and in "predict.py". It accepts the
+  # same words as "train.device", and both can be different.
+  device: auto
+  # The boxes keep a confidence above this one when the mAP is computed. A very low
+  # number is needed to compute it correctly, and 0 uses all the boxes.
+  score_minimum: 0.0
+  # This higher confidence is used for the precision, the recall and the drawn
+  # images. null takes the one that gives the best F1.
+  score_threshold: null
+  # The final test draws this number of images with their boxes, in the folder
+  # "renders" of the run. Write 0 to draw nothing.
+  examples: 8
+  # When an epoch beats the best score, this number of validation images is drawn
+  # with their boxes, in the same folder. Write 0 to draw nothing.
+  epoch_pictures: 8
 
 output:
-  folder: runs
-  name: cocov2
-  keep_checkpoints: 3         # Older checkpoints are deleted.
-  render_images: 8            # Images in each picture of samples or results.
+  # Each training has its own folder here: run001, run002, and so on.
+  folder: runs/cocov2

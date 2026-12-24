@@ -11,6 +11,7 @@ Reading the files from the disk is not part of it.
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import NamedTuple
 
@@ -20,7 +21,12 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from picxel.checkpoint import load_state
-from picxel.config import Config, config_from_dict
+from picxel.config import (
+    Config,
+    ModelConfig,
+    PreprocessConfig,
+    config_from_dict,
+)
 from picxel.dataset import Batch
 from picxel.loss import LOSS_NAMES, DetectionLoss
 from picxel.metrics import ImageResult
@@ -118,14 +124,51 @@ def choose_device(name: str) -> torch.device:
     """Choose the device that does the work.
 
     Args:
-        name: "auto", "cpu", "cuda" or another name known by PyTorch.
+        name: "auto", "cpu", "cuda", or "rocm", which means the same as
+            "cuda" for PyTorch. "cuda:1" is the second graphics card.
 
     Returns:
         The device. "auto" takes the graphics card when there is one.
     """
+    ready = torch.cuda.is_available()
     if name == "auto":
-        name = "cuda" if torch.cuda.is_available() else "cpu"
+        name = "cuda" if ready else "cpu"
+    name = name.replace("rocm", "cuda")
+    if name.startswith("cuda") and not ready:
+        raise ValueError("PyTorch sees no graphics card. Use device: auto.")
     return torch.device(name)
+
+
+def set_threads(count: int | None) -> None:
+    """Choose how many cores of the processor work together.
+
+    Args:
+        count: Number of cores, or None to let PyTorch choose.
+    """
+    if count is not None:
+        torch.set_num_threads(count)
+
+
+def describe_preprocessor(settings: PreprocessConfig) -> dict:
+    """Give the arguments of `Preprocessor`.
+
+    Args:
+        settings: Section "model.preprocess".
+
+    Returns:
+        Name and value of each argument.
+    """
+    return {
+        "input_size": settings.input_size,
+        "reduction": settings.reduction,
+        "colour_reduction": settings.colour.reduction,
+        "edge_factor": settings.shape.edge_factor,
+        "colour_factor": settings.colour.factor,
+        "colour_weights": settings.colour.weights,
+        "colour_floor": settings.colour.floor,
+        "band_level": settings.band_level,
+        "strip_rows": settings.strip_rows,
+    }
 
 
 def make_detector(config: Config, class_count: int) -> Detector:
@@ -139,38 +182,47 @@ def make_detector(config: Config, class_count: int) -> Detector:
         A detector with fresh weights.
     """
     model = config.model
-    network = {
-        "widths": model.widths,
-        "depths": model.depths,
-        "kernels": model.kernels,
-        "first_width": model.first_width,
-        "neck_kernel": model.neck_kernel,
-        "shrink_kernel": model.shrink_kernel,
-    }
     postprocess = {
         "max_detections": model.max_detections,
-        "overlap_limit": model.overlap_limit,
-        "suppression_rounds": model.suppression_rounds,
+        "overlap_limit": model.postprocess.nms_iou,
+        "suppression_rounds": model.postprocess.nms_rounds,
     }
-    preprocess = config.to_dict()["data"]["preprocess"]
     return build_detector(
-        class_count, preprocess, network, model.hidden, postprocess
+        class_count,
+        describe_preprocessor(model.preprocess),
+        asdict(model.backbone),
+        asdict(model.neck),
+        asdict(model.box_regressor),
+        asdict(model.classifier),
+        postprocess,
     )
 
 
-def load_detector(path: Path, device: torch.device) -> tuple[Detector, dict]:
+def load_detector(
+    path: Path, device: torch.device, settings: ModelConfig
+) -> tuple[Detector, dict]:
     """Build a trained detector from the file best.pt.
 
     Args:
         path: File written by the training.
         device: Device that will do the work.
+        settings: Present section "model". Only its number of objects and its
+            postprocessor replace those of the training, because they change
+            no weight.
 
     Returns:
         The detector, ready to detect, and all the saved values.
     """
     state = load_state(path)
     config = config_from_dict(state["config"])
-    detector = make_detector(config, len(state["names"]))
+    model = replace(
+        config.model,
+        max_detections=settings.max_detections,
+        postprocess=settings.postprocess,
+    )
+    detector = make_detector(
+        replace(config, model=model), len(state["names"])
+    )
     detector.load_state_dict(state["model"])
     return detector.to(device).fuse(), state
 
@@ -225,17 +277,21 @@ def show_progress(bar: tqdm, fps: float, losses: list[float]) -> None:
     bar.set_postfix_str(f"fps={fps:.0f} {errors}", refresh=False)
 
 
-def split_batch(batch: Batch, detections: Detections) -> list[ImageResult]:
+def split_batch(
+    batch: Batch, detections: Detections, minimum: float
+) -> list[ImageResult]:
     """Separate the results of a batch, image by image.
 
     Args:
         batch: Images and true boxes, on the processor.
         detections: Boxes given by the detector, on the processor.
+        minimum: The boxes keep a confidence above this one. The removed
+            boxes have a confidence of 0, so they are always left out.
 
     Returns:
-        Found and true boxes of each image. The removed boxes are left out.
+        Found and true boxes of each image.
     """
-    kept = detections.scores > 0
+    kept = detections.scores > minimum
     owned = batch.owners == torch.arange(len(batch.sizes))[:, None]
     return [
         ImageResult(
@@ -281,6 +337,7 @@ def run_detection(
     loader: DataLoader,
     device: torch.device,
     text: str,
+    minimum: float = 0.0,
 ) -> PassResult:
     """Detect the objects of many images without learning anything.
 
@@ -290,6 +347,7 @@ def run_detection(
         loader: Batches to read.
         device: Device that does the work.
         text: Text on the left of the progress bar.
+        minimum: Smallest confidence of the boxes that are measured.
 
     Returns:
         The mean errors, the speed and the boxes of each image.
@@ -303,6 +361,6 @@ def run_detection(
         batch = batch.move(device)
         features, found = detect_batch(detector, batch, meter)
         errors.add(measure_errors(detector, criterion, features, batch).cpu())
-        images.extend(split_batch(batch.move(CPU), found.move(CPU)))
+        images.extend(split_batch(batch.move(CPU), found.move(CPU), minimum))
         show_progress(bar, meter.fps, errors.means())
     return PassResult(errors.means(), meter.summary(), images)

@@ -18,10 +18,9 @@ from PIL import Image
 from torch import Tensor
 from torch.utils.data import BatchSampler, DataLoader, Dataset, Sampler
 
-from picxel.config import AugmentConfig
-from picxel.prepare import stack_images
-from picxel.scan import ImageList
-
+from picxel.config import AugmentConfig, DataConfig
+from picxel.model import stack_images
+from picxel.scan import Choice, ImageList, Rules, load_images
 
 # Importance of red, green and blue in the light of a pixel.
 LIGHT_WEIGHTS = (0.299, 0.587, 0.114)
@@ -51,24 +50,87 @@ class Batch(NamedTuple):
         return Batch(*(part.to(device, non_blocking=True) for part in self))
 
 
-def read_class_names(root: Path) -> list[str]:
-    """Read the class names in the file data.yaml of the dataset.
+def read_class_names(path: Path) -> list[str]:
+    """Read the names of the classes.
 
     Args:
-        root: Folder of the dataset.
+        path: YAML file with a key "names", such as the file data.yaml of a
+            dataset.
 
     Returns:
         The names, in the order of the class numbers.
     """
-    text = (Path(root) / "data.yaml").read_text(encoding="utf-8")
+    text = Path(path).read_text(encoding="utf-8")
     names = yaml.safe_load(text)["names"]
     if isinstance(names, dict):
         names = [names[number] for number in sorted(names)]
     return [str(name) for name in names]
 
 
+def read_folder(
+    folder: str,
+    limit: int | None,
+    data: DataConfig,
+    class_count: int,
+    workers: int,
+) -> ImageList:
+    """List the images of a folder that can be used.
+
+    Args:
+        folder: Folder that contains "images" and "labels".
+        limit: Largest number of images, or None to use them all.
+        data: Section "data" of the settings.
+        class_count: Number of classes.
+        workers: Number of processes that check the files.
+
+    Returns:
+        The images to use.
+    """
+    rules = Rules(class_count, data.filter.ignore_empty_boxes)
+    choice = Choice(data.filter.keep_empty, limit, data.split_seed)
+    return load_images(Path(folder), rules, workers, choice)
+
+
+def read_train_images(
+    data: DataConfig, class_count: int, workers: int
+) -> ImageList:
+    """List the training images, at most "data.max_train_samples" of them.
+
+    Args:
+        data: Section "data" of the settings.
+        class_count: Number of classes.
+        workers: Number of processes that check the files.
+
+    Returns:
+        The images to use.
+    """
+    return read_folder(
+        data.train_data, data.max_train_samples, data, class_count, workers
+    )
+
+
+def read_test_images(
+    data: DataConfig, class_count: int, workers: int
+) -> ImageList:
+    """List the test images, at most "data.max_test_samples" of them.
+
+    Args:
+        data: Section "data" of the settings.
+        class_count: Number of classes.
+        workers: Number of processes that check the files.
+
+    Returns:
+        The images to use. The validation takes its share of them.
+    """
+    return read_folder(
+        data.test_data, data.max_test_samples, data, class_count, workers
+    )
+
+
 class Augmenter:
     """Change an image and its boxes at random.
+
+        flip --> colours --> blur --> slant --> zoom and stretch --> noise
 
     The result has the size that the preprocessor wants. The image is therefore
     resized at most once, and not at all when it already has the right size
@@ -103,7 +165,7 @@ class Augmenter:
             The image and its boxes.
         """
         mirrored = boxes.copy()
-        if rng.random() >= self.settings.flip:
+        if rng.random() >= self.settings.flip_probability:
             return image, boxes
         # The left side becomes the right side, so x1 and x2 change places.
         mirrored[:, [0, 2]] = image.width - boxes[:, [2, 0]]
@@ -111,7 +173,7 @@ class Augmenter:
 
     def choose_window(
         self, size: np.ndarray, rng: np.random.Generator
-    ) -> tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Draw the window through which the image is seen.
 
         Args:
@@ -120,18 +182,23 @@ class Augmenter:
 
         Returns:
             The top left corner and the size of the window, in pixels of the
-            image. Without a zoom, the window is the image.
+            image, and the horizontal and vertical enlargement of its content.
+            Without any change, the window is the image.
         """
+        low, high = self.settings.scale
+        shape = np.array([rng.uniform(*self.settings.stretch), 1.0])
         factor = 1.0
         window = size
         space = size
-        if rng.random() < self.settings.zoom_chance:
-            factor = rng.uniform(*self.settings.zoom)
+        if rng.random() < self.settings.scale_probability:
+            # Objects twice as large are seen through half of the image.
+            factor = rng.uniform(1 / high, 1 / low)
         window = np.maximum(np.round(size * factor), 1)
         space = size - window
         return (
             np.round(rng.uniform(np.minimum(space, 0), np.maximum(space, 0))),
             window,
+            shape * self.side / (window * shape).max(),
         )
 
     def zoom(
@@ -139,8 +206,9 @@ class Augmenter:
     ) -> tuple[Image.Image, np.ndarray]:
         """Look at the image through a smaller or larger window.
 
-        The window keeps the proportions of the image. A window larger than
-        the image is completed with grey, so the objects look smaller.
+        The window keeps the proportions of the image, unless "stretch"
+        changes them. A window larger than the image is completed with grey,
+        so the objects look smaller.
 
         Args:
             image: Source image.
@@ -152,25 +220,22 @@ class Augmenter:
             boxes.
         """
         size = np.array(image.size, dtype=np.float64)
-        corner, window = self.choose_window(size, rng)
-        scale = self.side / window.max()
+        corner, window, scale = self.choose_window(size, rng)
         low = np.maximum(corner, 0)
         high = np.minimum(corner + window, size)
         start = np.round((low - corner) * scale).astype(int)
         end = np.round((high - corner) * scale).astype(int)
-        grey = (self.band_level,) * 3
+        shape = np.maximum(np.round(window * scale), 1).astype(int).tolist()
         view = image
-        if scale != 1 or corner.any():
-            view = Image.new(
-                "RGB", np.round(window * scale).astype(int).tolist(), grey
-            )
+        if (scale != 1).any() or (window != size).any():
+            view = Image.new("RGB", shape, (self.band_level,) * 3)
             image = image.resize(
                 np.maximum(end - start, 1).tolist(),
                 Image.Resampling.BILINEAR,
                 (*low, *high),
             )
             view.paste(image, tuple(start.tolist()))
-        moved = (boxes - np.tile(corner, 2)) * scale
+        moved = (boxes - np.tile(corner, 2)) * np.tile(scale, 2)
         return view, moved.astype(np.float32)
 
     def recolour(
@@ -178,8 +243,8 @@ class Augmenter:
     ) -> Image.Image:
         """Change the light, the contrast and the strength of the colours.
 
-        The three changes are weighted sums of red, green and blue, so one
-        table of weights makes them all at once.
+        These changes, and the exchange of dark and light, are weighted sums
+        of red, green and blue. One table of weights makes them all at once.
 
         Args:
             image: Source image.
@@ -191,13 +256,96 @@ class Augmenter:
         settings = self.settings
         limits = (settings.brightness, settings.contrast, settings.saturation)
         light, contrast, colour = (1 + rng.uniform(-x, x) for x in limits)
+        inverted = rng.random() < settings.invert_probability
         mean = light * np.asarray(image.convert("L")).mean()
         greyness = np.tile((1 - colour) * np.array(LIGHT_WEIGHTS), (3, 1))
         weights = light * contrast * (colour * np.eye(3) + greyness)
         # The contrast moves the pixels away from the mean light.
         shift = np.full((3, 1), (1 - contrast) * mean)
-        table = np.hstack((weights, shift)).ravel().tolist()
-        return image.convert("RGB", table) if any(limits) else image
+        table = np.hstack((weights, shift))
+        if inverted:
+            table = np.array([0, 0, 0, 255]) - table
+        if any(limits) or inverted:
+            image = image.convert("RGB", table.ravel().tolist())
+        return image
+
+    def blur(
+        self, image: Image.Image, rng: np.random.Generator
+    ) -> Image.Image:
+        """Remove the small details, from time to time.
+
+        The image becomes smaller, then takes its size back. Its boxes do not
+        move.
+
+        Args:
+            image: Source image.
+            rng: Source of random numbers.
+
+        Returns:
+            The image, or its blurred copy.
+        """
+        factor = rng.uniform(*self.settings.blur_factor)
+        size = np.maximum(np.array(image.size) / factor, 1).astype(int)
+        if rng.random() >= self.settings.blur_probability:
+            return image
+        return image.resize(size.tolist(), Image.Resampling.BOX).resize(
+            image.size, Image.Resampling.BILINEAR
+        )
+
+    def slant(
+        self, image: Image.Image, boxes: np.ndarray, rng: np.random.Generator
+    ) -> tuple[Image.Image, np.ndarray]:
+        """Lean the image to one side, as in italic writing.
+
+        The rows stay level. The middle row does not move, and each new box
+        surrounds the whole slanted box.
+
+        Args:
+            image: Source image.
+            boxes: Corners (n, 4) in pixels.
+            rng: Source of random numbers.
+
+        Returns:
+            The image and its boxes.
+        """
+        largest = self.settings.shear
+        slope = np.tan(np.radians(rng.uniform(-largest, largest)))
+        middle = image.height / 2
+        moves = (boxes[:, [1, 3]] - middle) * slope
+        moved = boxes.copy()
+        if largest == 0:
+            return image, boxes
+        moved[:, 0] += moves.min(1)
+        moved[:, 2] += moves.max(1)
+        # PIL asks where each new pixel comes from, so the move is reversed.
+        view = image.transform(
+            image.size,
+            Image.Transform.AFFINE,
+            (1, -slope, slope * middle, 0, 1, 0),
+            Image.Resampling.BILINEAR,
+            fillcolor=(self.band_level,) * 3,
+        )
+        return view, moved
+
+    def add_noise(
+        self, image: Image.Image, rng: np.random.Generator
+    ) -> Image.Image:
+        """Add a random grain, as in a photo taken in the dark.
+
+        Args:
+            image: Source image.
+            rng: Source of random numbers.
+
+        Returns:
+            The new image. The strength of the grain is drawn for each image.
+        """
+        strength = 255 * rng.uniform(0, self.settings.noise)
+        grain = np.zeros(0, np.float32)
+        if strength == 0:
+            return image
+        grain = rng.standard_normal((image.height, image.width, 3), np.float32)
+        grain = np.asarray(image) + strength * grain
+        return Image.fromarray(grain.clip(0, 255).astype(np.uint8))
 
     def __call__(
         self,
@@ -219,8 +367,10 @@ class Augmenter:
         """
         image, boxes = self.flip(image, boxes, rng)
         # The colours change first, so the added grey stays that of the bands.
-        image = self.recolour(image, rng)
+        image = self.blur(self.recolour(image, rng), rng)
+        image, boxes = self.slant(image, boxes, rng)
         image, boxes = self.zoom(image, boxes, rng)
+        image = self.add_noise(image, rng)
         boxes, kept = clip_boxes(
             boxes, image.size, self.settings.visible_share
         )
@@ -410,16 +560,16 @@ def build_loader(
     )
 
 
-def choose_validation(count: int, wanted: int, seed: int) -> np.ndarray:
+def choose_validation(count: int, share: float, seed: int) -> np.ndarray:
     """Draw the validation images from the test images.
 
     Args:
         count: Number of test images.
-        wanted: Number of validation images.
+        share: Share of these images that the validation uses.
         seed: First number of the draw. The same seed gives the same images.
 
     Returns:
         Numbers of the chosen images, in rising order.
     """
     order = np.random.default_rng(seed).permutation(count)
-    return np.sort(order[:wanted])
+    return np.sort(order[: max(round(count * share), 1)])

@@ -55,17 +55,19 @@ def small_values(dataset_root: Path, tmp_path: Path) -> dict:
     """Give settings that make a complete training last a few seconds."""
     return {
         "data": {
-            "root": str(dataset_root),
-            "validation_images": 5,
-            "workers": 1,
-            "preprocess": {"input_size": 128},
+            "classes_file": str(dataset_root / "data.yaml"),
+            "train_data": str(dataset_root / "train"),
+            "test_data": str(dataset_root / "test"),
+            "val_from_test": 0.625,
+            "sample_pictures": 2,
         },
-        "model": {"max_detections": 20},
-        "train": {"epochs": 3, "batch_size": 4, "device": "cpu"},
-        "output": {
-            "folder": str(tmp_path / "runs"),
-            "name": "toy",
-            "keep_checkpoints": 2,
-            "render_images": 2,
+        "model": {"preprocess": {"input_size": 128}, "max_detections": 20},
+        "train": {
+            "epochs": 3,
+            "device": "cpu",
+            "loader": {"batch_size": 4, "workers": 1},
+            "checkpoint": {"keep": 2},
         },
+        "eval": {"device": "cpu", "examples": 2, "epoch_pictures": 2},
+        "output": {"folder": str(tmp_path / "runs" / "toy")},
     }

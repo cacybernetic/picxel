@@ -26,8 +26,19 @@ from picxel.model import Detector, Features, cells_to_boxes
 
 LOSS_NAMES = ("total", "heat", "size", "offset", "class")
 
-# The nine cells around a centre, as column and row steps.
-NEIGHBOURS = tuple((col, row) for row in (-1, 0, 1) for col in (-1, 0, 1))
+
+def list_neighbours(radius: int) -> list[tuple[int, int]]:
+    """List the cells around a centre, as column and row steps.
+
+    Args:
+        radius: Distance of the farthest cells. 1 gives nine cells, and 0
+            gives only the cell of the centre.
+
+    Returns:
+        The steps, row by row.
+    """
+    steps = range(-radius, radius + 1)
+    return [(col, row) for row in steps for col in steps]
 
 
 class Targets(NamedTuple):
@@ -100,7 +111,9 @@ def grid_targets(
     lengths = (boxes[:, 2:] - boxes[:, :2]) / step
     cells = centres.long().clamp(0, side - 1)
     spreads = (lengths * settings.spread).clamp(min=settings.smallest_spread)
-    steps = torch.tensor(NEIGHBOURS, device=boxes.device)[None]
+    steps = torch.tensor(
+        list_neighbours(settings.box_radius), device=boxes.device
+    )[None]
     around = cells[:, None] + steps
     inside = ((around >= 0) & (around < side)).all(2)
     weights = torch.exp(-(steps / spreads[:, None]).square().sum(2) / 2)
@@ -112,7 +125,7 @@ def grid_targets(
         draw_heat(cells, spreads, owners, batch, side),
         (around[..., 1] * side + around[..., 0]).view(-1),
         weights.view(-1),
-        objects.repeat_interleave(len(NEIGHBOURS)),
+        objects.repeat_interleave(steps.shape[1]),
     )
 
 
@@ -207,23 +220,47 @@ def box_error(found: Tensor, true: Tensor) -> Tensor:
 class DetectionLoss(nn.Module):
     """Add the four errors of the network."""
 
-    def __init__(self, settings: LossConfig, smoothing: float) -> None:
+    def __init__(self, settings: LossConfig) -> None:
         """Store the settings.
 
         Args:
             settings: Importance and shape of each error.
-            smoothing: Small doubt left in the class targets.
         """
         parts = (
             settings.heat,
             settings.size,
             settings.offset,
-            settings.class_name,
+            settings.class_,
         )
         super().__init__()
         self.settings = settings
-        self.smoothing = smoothing
         self.register_buffer("importance", torch.tensor(parts))
+
+    def reading_places(
+        self, detector: Detector, places: Tensor, boxes: Tensor
+    ) -> Tensor:
+        """Choose where the classifier looks for the class of each cell.
+
+        During the training, "box_jitter" moves these places a little. The
+        classifier then learns to forgive a box that is not exact.
+
+        Args:
+            detector: Detector that made the features.
+            places: Numbers of the cells (M,).
+            boxes: True corners (M, 4) of the object of each cell.
+
+        Returns:
+            Horizontal and vertical positions (M, 2), between 0 and 1.
+        """
+        centres = detector.postprocessor.centres(places)
+        jitter = self.settings.box_jitter
+        moves = centres
+        if jitter == 0 or not detector.training:
+            return centres
+        moves = (2 * torch.rand_like(centres) - 1) * jitter
+        moves = moves * (boxes[:, 2:] - boxes[:, :2])
+        centres = centres + moves / detector.postprocessor.input_size
+        return centres.clamp(0, 1 - 1e-4)
 
     def cell_errors(
         self,
@@ -249,13 +286,16 @@ class DetectionLoss(nn.Module):
         values = features.flat()[owners, 1:, targets.places].float()
         middle = (boxes[:, :2] + boxes[:, 2:]) / 2
         offset = (middle - cells[:, :2]) / cells[:, 2:]
-        centres = detector.postprocessor.centres(targets.places)
+        centres = self.reading_places(detector, targets.places, boxes)
         names = detector.classifier(features, owners, centres)
         return (
             box_error(cells_to_boxes(values, cells), boxes),
             (values[:, 2:] - offset).abs().sum(1),
             F.cross_entropy(
-                names, labels, reduction="none", label_smoothing=self.smoothing
+                names,
+                labels,
+                reduction="none",
+                label_smoothing=self.settings.label_smoothing,
             ),
         )
 
